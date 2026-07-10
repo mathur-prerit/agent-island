@@ -1674,6 +1674,40 @@ check(daemonWaitsOrder == ["c-a", "c-c"],
 check(mergedOrder.map(\.fullID) == ["oc-wait", "c-a", "c-c", "oc-work", "c-b"],
       "SessionMergeOrder: priority asc then recency desc; fresh OpenCode rows sort above nil-activity daemon rows within a rank")
 
+// =====================================================================================
+// AutoExpandState: pure decision logic for auto-expanding the island when waiting.
+// =====================================================================================
+check(AutoExpandState.next(current: .idle, anyWaiting: true, enabled: true, manuallyExpanded: false) == .forced,
+      "AutoExpandState.next: idle -> forced when enabled + waiting + not manually expanded")
+check(AutoExpandState.next(current: .forced, anyWaiting: true, enabled: false, manuallyExpanded: false) == .idle,
+      "AutoExpandState.next: disabled -> idle even while waiting (never forces, auto-collapses)")
+check(AutoExpandState.next(current: .forced, anyWaiting: false, enabled: true, manuallyExpanded: false) == .idle,
+      "AutoExpandState.next: waiting cleared -> idle (auto-collapse)")
+check(AutoExpandState.next(current: .idle, anyWaiting: true, enabled: true, manuallyExpanded: true) == .idle,
+      "AutoExpandState.next: already manually expanded -> idle (auto-expand has nothing to force)")
+check(AutoExpandState.next(current: .dismissedThisEpisode, anyWaiting: true, enabled: true, manuallyExpanded: false) == .dismissedThisEpisode,
+      "AutoExpandState.next: dismissed stays dismissed while waiting continues (no re-forcing)")
+check(AutoExpandState.next(current: .dismissedThisEpisode, anyWaiting: false, enabled: true, manuallyExpanded: false) == .idle,
+      "AutoExpandState.next: dismissed resets to idle once waiting fully clears")
+check(AutoExpandState.next(current: .forced, anyWaiting: true, enabled: true, manuallyExpanded: false) == .forced,
+      "AutoExpandState.next: forced stays forced tick-over-tick while conditions still hold")
+
+let click1 = AutoExpandState.afterHeaderClick(current: .forced, manuallyExpanded: false)
+check(click1.next == .dismissedThisEpisode && click1.shouldToggleManual == false,
+      "AutoExpandState.afterHeaderClick: clicking a forced-only panel dismisses it, does NOT touch the manual preference")
+let click2 = AutoExpandState.afterHeaderClick(current: .idle, manuallyExpanded: false)
+check(click2.next == .idle && click2.shouldToggleManual == true,
+      "AutoExpandState.afterHeaderClick: idle -> ordinary manual toggle (persist)")
+let click3 = AutoExpandState.afterHeaderClick(current: .idle, manuallyExpanded: true)
+check(click3.next == .idle && click3.shouldToggleManual == true,
+      "AutoExpandState.afterHeaderClick: a manually-expanded panel collapses normally (persist)")
+let click4 = AutoExpandState.afterHeaderClick(current: .forced, manuallyExpanded: true)
+check(click4.next == .forced && click4.shouldToggleManual == true,
+      "AutoExpandState.afterHeaderClick: forced + already manually expanded -> ordinary manual toggle (not solely auto-expand's doing)")
+let click5 = AutoExpandState.afterHeaderClick(current: .dismissedThisEpisode, manuallyExpanded: false)
+check(click5.next == .dismissedThisEpisode && click5.shouldToggleManual == true,
+      "AutoExpandState.afterHeaderClick: clicking an already-dismissed panel again is an ordinary manual toggle")
+
 // Tidy up every fixture / install-root / scratch dir built above. (Top-level `defer` would be skipped
 // by the `exit()` below, so cleanup is explicit — matching the SettingsFile temp-dir teardown earlier.)
 for dir in fixtureWorkDirs { try? FileManager.default.removeItem(at: dir) }
