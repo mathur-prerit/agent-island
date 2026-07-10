@@ -68,16 +68,40 @@ expand, so the floating-island toggle gates this too.
 
 ### `toggleCollapsed()` (header click) — updated
 
+**Revised post-implementation** (an integration review found the original two-branch version below
+let a manual collapse get silently re-forced open on the next tick — see "Integration fix" below).
+
 ```
-if autoExpandState == .forced, !manualExpanded {
-    // Currently open ONLY because auto-expand forced it — a click means "dismiss this."
-    autoExpandState = .dismissedThisEpisode
-} else {
+let click = AutoExpandState.afterHeaderClick(current: autoExpandState, anyWaiting: lastAnyWaiting,
+                                             manuallyExpanded: manualExpanded)
+autoExpandState = click.next
+if click.shouldToggleManual {
     manualExpanded.toggle()
     UserDefaults.standard.set(manualExpanded, forKey: Self.expandedKey)
 }
 render()
 ```
+
+`afterHeaderClick` dismisses (records `.dismissedThisEpisode`, suppressing re-triggering until
+`anyWaiting` next reads false) whenever the click either (a) dismisses a panel open ONLY because
+auto-expand forced it, or (b) collapses a manually-expanded panel while something is STILL
+waiting — both are "the user just told the panel to go away while an alert condition holds," and
+both must stick the same way. `lastAnyWaiting` is a cache updated each `updateAutoExpand` tick
+(`IslandPanel`'s `toggleCollapsed()` is a zero-argument `@objc` action, so it can't receive fresh
+data at click time — the cache may be up to one refresh tick, ~3s, stale, same as everything else
+in this app's polling cadence).
+
+### Integration fix: manual-expand-overlapping-a-wait, then manual collapse mid-wait
+
+The original design (directly above, now superseded) only recorded a dismissal when
+`autoExpandState == .forced` at click time. But if the user manually expands the panel BEFORE any
+wait starts, a session then starts waiting while it's already open (this correctly leaves
+`autoExpandState == .idle` — nothing for auto-expand to force), and the user then manually
+collapses it — that collapse doesn't touch `autoExpandState == .forced` at all, so no dismissal was
+recorded, and the very next tick's `anyWaiting == true, manuallyExpanded == false` silently forced
+it back open. Fixed by tracking `isCollapsing = manuallyExpanded` (this click is about to flip
+`manuallyExpanded` from true to false) and recording the dismissal whenever `isCollapsing &&
+anyWaiting`, not only in the auto-forced-only case.
 
 ## Explicitly out of scope (v1)
 
