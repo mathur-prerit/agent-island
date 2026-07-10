@@ -128,9 +128,9 @@ by-eye (a temp **fixture db** with the real schema is what the tests build — t
 - By-eye (left for live verification): real OpenCode sessions showing up in the running app with the
   `[OC]` badge alongside Claude rows, and confirming the working/waiting feel against a live session.
 
-## Codex — DEFERRED (seam only; NOT implemented)
+## Codex — DEFERRED (seam only; NOT implemented) — SUPERSEDED, see the 2026-07-10 entry below
 
-Per user decision: `codex` (OpenAI Codex CLI) is **not installed** on this machine and there is no
+Per user decision (at the time): `codex` (OpenAI Codex CLI) was **not installed** on this machine and there was no
 real data to verify a parser against, so shipping an unverified Codex parser was explicitly rejected.
 The `SessionProvider` protocol is ready for it (add a `case codex` + a `CodexProvider`), but no parser
 exists. Research-level expectations to confirm during a future Codex spike (do NOT trust until
@@ -141,3 +141,82 @@ verified against real data):
   working-vs-waiting-vs-finished signal — the same facts the Claude/OpenCode spikes established.
 - No hook/event mechanism is assumed; treat as poll-only like OpenCode unless a spike finds otherwise.
 - Only then implement `CodexProvider` behind the protocol with fixture-backed self-tests.
+
+# Codex provider — VERIFIED (GO; implemented as `CodexProvider`)
+
+Date: 2026-07-10
+
+The blocker from the 2026-06-18 entry cleared: codex **0.144.1** is installed
+(`/opt/homebrew/bin/codex`) and `~/.codex/sessions/` holds real rollout data (9 files at spike
+time, including live sessions and sub-agent rollouts). Every fact below was verified read-only
+against that real data before any parsing shipped (issue #8).
+
+## Verified facts
+
+### Session layout
+- `~/.codex/sessions/YYYY/MM/DD/rollout-<local-ts>-<uuid>.jsonl` — date-partitioned by the session's
+  START date in LOCAL time (filename timestamps are local; in-record timestamps are UTC ISO-8601
+  with fractional seconds, same format as Claude → `TranscriptClock.parse` reused).
+- The filename's trailing uuid == `session_meta.payload.id` (verified equal).
+- Every line: `{"timestamp": ISO-8601, "type": <record type>, "payload": {…}}`.
+- `~/.codex/history.jsonl` exists ({session_id, text, ts} per user prompt) — not needed; the
+  rollout's own `user_message` events carry the prompt text.
+
+### Record vocabulary (all 9 real files sampled)
+- Line 1 is `session_meta`: `id`, `timestamp` (start), `cwd` (label source), `thread_source`
+  ("user" | "subagent"), `source` ("cli" | `{subagent:{thread_spawn:{parent_thread_id,…}}}`),
+  `cli_version`, `base_instructions` (huge; never read).
+- `response_item` payload.type: `message` (role user|assistant|**developer — INJECTED instructions,
+  not the human**), `reasoning`, `custom_tool_call`(+`_output`), `function_call`(+`_output`),
+  `agent_message`.
+- `event_msg` payload.type: `task_started`, `task_complete{last_agent_message}`,
+  `turn_aborted{reason:"interrupted"}`, `token_count{info:{total_token_usage,last_token_usage,
+  model_context_window}}`, `user_message{message}` (title source), `agent_message`; noise:
+  `sub_agent_activity`, `web_search_end`, `patch_apply_end`.
+- Observed real file endings: `turn_aborted` | `custom_tool_call` (mid tool-loop) | `task_complete`
+  — with `token_count`/`reasoning`/developer records TRAILING the terminal event (hence the
+  skip-list walk in `CodexState`).
+- **Sub-agent sessions are separate rollout files** (`thread_source=="subagent"`): 5 of the 9 real
+  files were sub-agents of ONE parent. Excluded from top-level rows (the OpenCode `parent_id`
+  analogue); `parent_thread_id` is the seam for a future `subDigests` rollup.
+- NO approval/permission event observed in 0.144.1 data ⇒ `waiting(.permission)` is NOT emitted
+  (unverified parsing doesn't ship). A blocked-on-approval session degrades safely: trailing tool
+  call ⇒ working ≤ idle window ⇒ finished ⇒ dropped at the active window.
+
+### State mapping chosen (poll-style; the OpenCode window shape) — `CodexState`
+Walk back to the last STATE-SIGNAL record (skip `token_count`/`reasoning`/developer/unknown), then:
+- turn ended (`task_complete`, `turn_aborted` any reason) or assistant text tail: <12s ⇒ working
+  (brief lull / mid-turn preamble); ≤10min quiet ⇒ WAITING(stoppedTurn) — "complete" is NOT
+  finished, a stopped turn is waiting exactly like every Claude row; >10min ⇒ finished/idle.
+- turn in flight (`task_started`, user message, tool call — the trailing-`tool_use` analogue —,
+  tool output, or no signal yet): working, DOWNGRADED to finished past the idle window (every
+  state downgrades — the OpenCode shape, not the Claude waiting-only guard — so a dead/blocked
+  session can never pin phantom-working).
+- `lastActivity` = file mtime (one clock for discovery + state, the Claude precedent).
+- Resume/multi-file sessions: rows dedup by `session_meta.id`, newest mtime wins (never by cwd —
+  parallel sessions in one repo are separate rows).
+
+### Token source
+`token_count.info`: `last_token_usage.input_tokens` = that request's FULL context (cache included);
+`total_token_usage.output_tokens` = codex's own cumulative output sum. Figure = PEAK request
+context + latest cumulative output — the Claude fix-#10 semantics. Explicitly NOT
+`total_token_usage.input_tokens`: verified at 2.5M on a ~100K-context session (the exact
+re-count-context-every-request over-count fix #10 removed). Steps = tool-call count; title = first
+`user_message` text.
+
+### Failure handling (all → no sessions / row omitted, never crash)
+Absent `~/.codex`/`sessions`, unreadable dirs/files, junk (non-numeric) date dirs, garbage lines,
+a TRUNCATED mid-write tail line (dropped; mtime freshness covers the state), missing `session_meta`
+(row omitted this poll, reappears once flushed), missing `cwd` (row kept, short-id label).
+
+### Pure-tested vs by-eye
+- Pure-tested (sanitized REAL fixture lines + a temp on-disk sessions tree; the real `~/.codex` is
+  NEVER touched): `CodexRecord.parse` per record kind, the full `CodexState.deriveStatus` matrix
+  (incl. the phantom-working, complete≠finished, and skip-list locks), token/steps/title extraction,
+  the `session(…)` omit rules, discovery (recency drop, date-dir pruning, subagent exclusion,
+  resume dedup, truncated tail, graceful absence).
+- Smoke-tested live (read-only): polling the real `~/.codex/sessions` during an active codex run
+  yielded exactly ONE `[CX]` row (5 concurrent sub-agent files correctly excluded), status
+  working, real title/tokens/steps/startedAt.
+- By-eye (left for live verification): `[CX]` rows alongside Claude/OpenCode in the running app in
+  BOTH daemon-fresh and poll modes; interrupt ⇒ waiting; 10min idle ⇒ finished; 30min ⇒ dropped.
