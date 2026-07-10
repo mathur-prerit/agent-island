@@ -17,6 +17,10 @@ final class FirstMouseButton: NSButton {
 /// scroll view. Each row carries a per-state background tint and a CLI-style status cue: a
 /// braille spinner while running, a blinking caret while waiting, a static ✓/✗/· otherwise. A
 /// single shared ticker drives the motion (and is off when nothing animates / Reduce Motion).
+///
+/// The panel can also expand itself automatically when any session starts waiting for input
+/// (configurable; see `updateAutoExpand`), without disturbing the user's own manually-saved
+/// collapsed/expanded preference — see `AutoExpandState` for the full decision logic.
 final class IslandPanel: NSPanel {
     private let container = NSVisualEffectView()
     private let outerStack = NSStackView()          // vertical: [headerButton, scrollView]
@@ -25,7 +29,16 @@ final class IslandPanel: NSPanel {
     private let rowsStack = NSStackView()            // the scroll view's document view
     private var rowViews: [String: SessionRowView] = [:]
     private var lastRows: [Row] = []
-    private var expanded: Bool
+    private var manualExpanded: Bool
+    private var autoExpandState: AutoExpandState = .idle
+    /// The most recent `anyWaiting` value seen by `updateAutoExpand` — a header click can happen
+    /// between refresh ticks, so this may be up to one tick stale (same as everything else in the
+    /// app's ~3s polling cadence). Needed so a click that collapses the panel while something is
+    /// still waiting can record a dismissal (see `AutoExpandState.afterHeaderClick`).
+    private var lastAnyWaiting = false
+    /// What the panel currently shows: the user's own persisted preference, OR auto-expand
+    /// currently forcing it open. Never persisted itself — only `manualExpanded` is.
+    private var isExpanded: Bool { manualExpanded || autoExpandState == .forced }
 
     private var scrollWidth: NSLayoutConstraint!
     private var scrollHeight: NSLayoutConstraint!
@@ -74,7 +87,7 @@ final class IslandPanel: NSPanel {
     }
 
     init() {
-        expanded = UserDefaults.standard.bool(forKey: IslandPanel.expandedKey)  // default false = collapsed
+        manualExpanded = UserDefaults.standard.bool(forKey: IslandPanel.expandedKey)  // default false = collapsed
         super.init(contentRect: NSRect(x: 0, y: 0, width: 320, height: 80),
                    styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
                    backing: .buffered, defer: false)
@@ -157,8 +170,25 @@ final class IslandPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     @objc private func toggleCollapsed() {
-        expanded.toggle()
-        UserDefaults.standard.set(expanded, forKey: IslandPanel.expandedKey)
+        let click = AutoExpandState.afterHeaderClick(current: autoExpandState, anyWaiting: lastAnyWaiting,
+                                                      manuallyExpanded: manualExpanded)
+        autoExpandState = click.next
+        if click.shouldToggleManual {
+            manualExpanded.toggle()
+            UserDefaults.standard.set(manualExpanded, forKey: IslandPanel.expandedKey)
+        }
+        render()
+    }
+
+    /// Called once per refresh tick (from `AppController.refresh()`) with whether any session is
+    /// currently waiting for input and whether the feature is enabled (the setting AND the island
+    /// itself being shown). All the decision logic lives in `AutoExpandState`; this just applies it.
+    func updateAutoExpand(anyWaiting: Bool, enabled: Bool) {
+        lastAnyWaiting = anyWaiting
+        let next = AutoExpandState.next(current: autoExpandState, anyWaiting: anyWaiting,
+                                        enabled: enabled, manuallyExpanded: manualExpanded)
+        guard next != autoExpandState else { return }
+        autoExpandState = next
         render()
     }
 
@@ -208,7 +238,7 @@ final class IslandPanel: NSPanel {
         headerButton.imagePosition = .imageLeading
         headerButton.imageHugsTitle = true
         headerButton.attributedTitle = headerTitle()
-        scrollView.isHidden = !expanded
+        scrollView.isHidden = !isExpanded
         resizeAndReposition()
         updateTicker()
     }
@@ -216,7 +246,7 @@ final class IslandPanel: NSPanel {
     /// Run the shared CLI ticker only while the list is expanded and a row actually animates
     /// (working spinner / waiting caret), and never under Reduce Motion.
     private func updateTicker() {
-        let needs = expanded && !IslandAnimations.reduceMotion && rowViews.values.contains { $0.isAnimating }
+        let needs = isExpanded && !IslandAnimations.reduceMotion && rowViews.values.contains { $0.isAnimating }
         if needs {
             guard ticker == nil else { return }
             let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -233,11 +263,11 @@ final class IslandPanel: NSPanel {
     }
 
     private func headerTitle() -> NSAttributedString {
-        let chevron = expanded ? "▾" : "▸"
+        let chevron = isExpanded ? "▾" : "▸"
         let chevronAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
             .foregroundColor: NSColor.tertiaryLabelColor]
-        if expanded {
+        if isExpanded {
             // Expanded: the "agent-island" wordmark beside the logo, in full label colour, with the
             // aggregate token usage across the shown sessions trailing it (quieter) — a glanceable total.
             let s = NSMutableAttributedString(string: "agent-island", attributes: [
@@ -301,7 +331,7 @@ final class IslandPanel: NSPanel {
         let widest = max(headerButton.fittingSize.width, rowViews.values.map { $0.fittingSize.width }.max() ?? 0)
         scrollWidth.constant = min(max(240, widest), 460)
         let rowsContentHeight = rowsStack.fittingSize.height
-        scrollHeight.constant = expanded ? min(rowsContentHeight, maxRowsHeight) : 0
+        scrollHeight.constant = isExpanded ? min(rowsContentHeight, maxRowsHeight) : 0
         container.layoutSubtreeIfNeeded()
 
         let fitting = outerStack.fittingSize

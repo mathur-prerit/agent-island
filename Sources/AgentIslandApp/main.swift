@@ -28,6 +28,7 @@ final class AppController: NSObject, NSMenuDelegate {
     // closed on battery — clamshell sleep is a separate mechanism.)
     private var sleepToken: NSObjectProtocol?
     private let keepAwakeKey = "islandKeepAwake"   // UserDefaults bool; default off
+    private let autoExpandOnWaitingKey = "islandAutoExpandOnWaiting"   // UserDefaults bool; ABSENT key = on (default true)
 
     // Cached login-item state. SMAppService.status is a synchronous launchd/XPC query; reading it on
     // every 3s refresh() would hitch the main thread. We cache it and re-query only at start, after the
@@ -267,6 +268,13 @@ final class AppController: NSObject, NSMenuDelegate {
         keepAwakeToggle.state = UserDefaults.standard.bool(forKey: keepAwakeKey) ? .on : .off
         menu.addItem(keepAwakeToggle)
 
+        // Force the island open whenever ANY session is waiting for input, so a wait can't go
+        // unnoticed while collapsed; auto-collapses again once resolved. On by default.
+        let autoExpandToggle = NSMenuItem(title: "Auto-expand when waiting", action: #selector(toggleAutoExpandOnWaiting), keyEquivalent: "")
+        autoExpandToggle.target = self; autoExpandToggle.isEnabled = true
+        autoExpandToggle.state = autoExpandOnWaitingEnabled() ? .on : .off
+        menu.addItem(autoExpandToggle)
+
         // Start-on-boot, controllable right here in the menu (no need for the CLI). Registering the main
         // app as a login item from INSIDE the running .app is the reliable SMAppService path.
         let loginToggle = NSMenuItem(title: "Launch at login", action: #selector(toggleLoginItem), keyEquivalent: "")
@@ -300,6 +308,7 @@ final class AppController: NSObject, NSMenuDelegate {
         menu.addItem(quit)
 
         let waiting = sessions.filter { isWaiting($0.status) }.count
+        island.updateAutoExpand(anyWaiting: waiting > 0, enabled: islandEnabled && autoExpandOnWaitingEnabled())
         let workingCount = sessions.filter { $0.status == .working }.count
         let working = workingCount > 0
         updateSleepAssertion(on: UserDefaults.standard.bool(forKey: keepAwakeKey), working: working)
@@ -552,6 +561,18 @@ final class AppController: NSObject, NSMenuDelegate {
         let k = AppController.soundCueKeyPrefix + key
         if UserDefaults.standard.object(forKey: k) == nil { return true }
         return UserDefaults.standard.bool(forKey: k)
+    }
+
+    /// Whether auto-expand-on-waiting is enabled. Default ON when unset (mirrors `soundCueEnabled`'s
+    /// absent-key idiom — this setting should help by default, unlike `keepAwakeKey` which is opt-in).
+    private func autoExpandOnWaitingEnabled() -> Bool {
+        if UserDefaults.standard.object(forKey: autoExpandOnWaitingKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: autoExpandOnWaitingKey)
+    }
+
+    @objc private func toggleAutoExpandOnWaiting() {
+        UserDefaults.standard.set(!autoExpandOnWaitingEnabled(), forKey: autoExpandOnWaitingKey)
+        refresh()
     }
 
     @objc private func toggleSoundCue(_ sender: NSMenuItem) {

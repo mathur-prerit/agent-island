@@ -10,3 +10,6 @@ xcuserdata/
 # Per-task backlog handoffs (session scratch; pick from these next session) + stale handoff note
 backlog/
 HANDOFF.md
+
+# Isolated worktrees for subagent-driven development (session scratch)
+.worktrees/
