@@ -1,11 +1,12 @@
 import Foundation
 
 /// Which agent CLI a session came from. Drives the small per-row badge so a merged island can tell
-/// a Claude Code session from an OpenCode one. `claude` is the default/verified provider; others are
-/// additive and poll-only. (Codex is a documented SEAM — see `spike/FINDINGS.md` — not implemented.)
+/// a Claude Code session from an OpenCode or Codex one. `claude` is the default/verified provider;
+/// others are additive and poll-only.
 public enum SessionProviderKind: String, Equatable, Sendable {
     case claude
     case opencode
+    case codex
 
     /// A 1-glyph badge for the island/menu rows. Kept tiny + AppKit-free (just text); the App picks
     /// the color. Claude = the original anthropic mark stand-in; OpenCode = its terminal "oc".
@@ -13,6 +14,7 @@ public enum SessionProviderKind: String, Equatable, Sendable {
         switch self {
         case .claude:   return "C"
         case .opencode: return "OC"
+        case .codex:    return "CX"
         }
     }
 }
