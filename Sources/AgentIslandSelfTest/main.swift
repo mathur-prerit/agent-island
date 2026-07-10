@@ -1433,6 +1433,11 @@ check(ocUserMsg?.role == "user" && ocUserMsg?.completedMs == nil && ocUserMsg?.t
 check(OpenCodeMessage.parse("not json") == nil && OpenCodeMessage.parse("") == nil,
       "OpenCode parse: garbage / empty → nil")
 check(OpenCodeMessage.parse(#"{"time":{"created":1}}"#) == nil, "OpenCode parse: a blob with no role → nil")
+// CRASH regression lock: `Int(someHugeDouble)` TRAPS (fatal error) in Swift — a corrupt/garbled
+// value must degrade to a dropped field, never crash the whole app. 1e20 is far outside Int's range
+// (reproduced as a genuine app crash before the fix — see spike/FINDINGS.md-adjacent review notes).
+check(OpenCodeMessage.parse(#"{"role":"assistant","tokens":{"total":1e20}}"#)?.tokensTotal == Int.max,
+      "OpenCode parse: an out-of-range tokens.total does NOT crash (clamped to Int.max, not trapped)")
 
 // --- OpenCode state mapping (poll-style; mirrors the Claude recency approach). now-anchored. ---
 let ocNow = Date(timeIntervalSince1970: 1_771_229_500)   // just after the real-data timestamps above
@@ -1696,6 +1701,11 @@ check(CodexRecord.parse(line: cxSubMetaLine)?.metaIsSubagent == true,
       "Codex parse: thread_source=subagent → metaIsSubagent")
 check(CodexRecord.parse(line: #"{"type":"session_meta","payload":{"id":"x","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p"}}}}}"#)?.metaIsSubagent == true,
       "Codex parse: dict-shaped source alone also flags a subagent (belt-and-suspenders)")
+// MISCLASSIFICATION regression lock: an explicit JSON null (`"subagent":null`, e.g. a serialized
+// Option::None) is NOT the same as "subagent present" — NSNull != nil in Swift, so a naive `!= nil`
+// check would wrongly exclude a real top-level session from the island with no error anywhere.
+check(CodexRecord.parse(line: #"{"type":"session_meta","payload":{"id":"top-level","thread_source":"user","source":{"subagent":null}}}"#)?.metaIsSubagent == false,
+      "Codex parse: source.subagent = explicit JSON null is NOT a subagent (NSNull must not misclassify)")
 check(CodexRecord.parse(line: #"{"timestamp":"2026-07-10T07:05:58.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"019f4acc-b879-78a0-be63-546ae3c3da28","started_at":1783666358,"model_context_window":353400}}"#)?.kind == .taskStarted,
       "Codex parse: event_msg/task_started")
 check(CodexRecord.parse(line: #"{"timestamp":"2026-07-10T07:06:08.350Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"019f4ad8-f787-7871-8f83-05ecc290915c","last_agent_message":"done","completed_at":1783667168,"duration_ms":7380}}"#)?.kind == .taskComplete,
@@ -1708,6 +1718,10 @@ let cxTokenLine = #"{"timestamp":"2026-07-10T07:08:00.000Z","type":"event_msg","
 let cxToken = CodexRecord.parse(line: cxTokenLine)
 check(cxToken?.kind == .tokenCount && cxToken?.lastRequestContext == 36412 && cxToken?.totalOutputTokens == 2597,
       "Codex parse: token_count → last-request context + cumulative output (NOT the 166K cumulative input)")
+// CRASH regression lock: `Int(someHugeDouble)` TRAPS in Swift (reproduced as a real app crash before
+// the fix) — a garbled/corrupt token_count value must degrade, never bring down the whole app.
+check(CodexRecord.parse(line: #"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1e20},"total_token_usage":{"output_tokens":1e20}}}}"#)?.lastRequestContext == Int.max,
+      "Codex parse: an out-of-range token_count value does NOT crash (clamped to Int.max, not trapped)")
 let cxUserLine = #"{"timestamp":"2026-07-10T07:05:20.000Z","type":"event_msg","payload":{"type":"user_message","message":"add codex provider support","images":[],"text_elements":[]}}"#
 let cxUser = CodexRecord.parse(line: cxUserLine)
 check(cxUser?.kind == .userMessage && cxUser?.userText == "add codex provider support",
@@ -1814,10 +1828,17 @@ check(cxMapped?.provider == .codex && cxMapped?.label == "svc",
 check(cxMapped?.status == .waitingForInput(.stoppedTurn) && cxMapped?.title == "add codex provider support"
       && cxMapped?.tokens == 36_412 + 2_597 && cxMapped?.startedAt == TranscriptClock.parse("2026-07-10T07:04:36.733Z"),
       "CodexProvider.session: status/title/tokens/startedAt derived end-to-end from real lines")
-let cxNoCwd = CodexProvider.session(records: [CodexRecord(kind: .sessionMeta, metaID: "id-1")],
+let cxNoCwd = CodexProvider.session(records: [CodexRecord(kind: .sessionMeta, metaID: nil)],
                                     fullID: "0123456789abcdef", mtime: cxUpd(5), now: cxNow)
-check(cxNoCwd?.label == "01234567",
-      "CodexProvider.session: missing cwd keeps the row, label falls back to short id")
+check(cxNoCwd?.fullID == "0123456789abcdef" && cxNoCwd?.label == "01234567",
+      "CodexProvider.session: missing cwd keeps the row, label falls back to short id (fullID fallback when meta has no id)")
+// STABLE IDENTITY lock: when session_meta DOES carry an id, the emitted fullID is that id, NOT the
+// file-derived fallback — this is what makes a resumed session's row identity (and downstream App
+// state keyed by fullID: dismissed-finished, sound-cue history) survive across rollout files.
+let cxWithMetaID = CodexProvider.session(records: [CodexRecord(kind: .sessionMeta, metaID: "stable-id-1")],
+                                         fullID: "file-derived-id", mtime: cxUpd(5), now: cxNow)
+check(cxWithMetaID?.fullID == "stable-id-1",
+      "CodexProvider.session: fullID prefers session_meta's own id over the file-derived fallback")
 check(CodexProvider.session(records: [cxSubMetaLine].compactMap(CodexRecord.parse(line:)),
                             fullID: "x", mtime: cxUpd(5), now: cxNow) == nil,
       "CodexProvider.session: a sub-agent rollout is NOT a top-level row")
@@ -1879,12 +1900,73 @@ let cxJunkDir = cxRoot.appendingPathComponent("not-a-year")
 try? FileManager.default.createDirectory(at: cxJunkDir, withIntermediateDirectories: true)
 cxWrite(cxJunkDir, name: "rollout-2026-07-10T12-00-00-\(idH).jsonl", lines: [cxMetaFor(id: idH), cxTurnEnd])
 let cxPolled = CodexProvider(sessionsDir: cxRoot.path).poll(now: cxDiscoverNow)
-check(Set(cxPolled.map(\.fullID)) == [idA, idE, idG],
-      "CodexProvider discovery: fresh + truncated-tail kept; stale, subagent, meta-less, pruned-dir, junk-dir all dropped")
+// F and G are two rollout files (different filenames) sharing ONE session_meta id (idF) — the
+// resumed-session case. The dedup'd row's fullID is idF (the STABLE content id), not idG (the
+// filename of whichever file's mtime happened to win) — locking the fullID-instability fix.
+check(Set(cxPolled.map(\.fullID)) == [idA, idE, idF],
+      "CodexProvider discovery: fresh + truncated-tail kept; stale, subagent, meta-less, pruned-dir, junk-dir all dropped; resumed pair dedups to the STABLE content id (idF), not the winning file's name (idG)")
 check(cxPolled.filter { $0.fullID == idG || $0.fullID == idF }.count == 1,
       "CodexProvider discovery: a resumed session (two rollouts, one meta id) dedups to ONE row (newest mtime)")
 check(CodexProvider(sessionsDir: "/no/such/codex/sessions").poll() == [],
       "CodexProvider: an absent sessions dir yields no sessions (never crashes)")
+
+// --- CodexProvider date-prune slack: widened from 7 to 90 days. A rollout file sitting in a day-dir
+//     ~40 days back (simulating a long-resumed session still being appended to) is still discovered
+//     because its mtime is fresh; something far beyond the slack (~200 days) stays pruned, so the
+//     walk stays provably bounded regardless of how long the user has had codex installed. ---
+let cx40DaysAgo = Calendar.current.date(byAdding: .day, value: -40, to: cxDiscoverNow)!
+let cx200DaysAgo = Calendar.current.date(byAdding: .day, value: -200, to: cxDiscoverNow)!
+let idOldButFresh = "40404040-4040-4040-4040-404040404040"
+let cx40Dir = cxRoot.appendingPathComponent(cxDayFmt.string(from: cx40DaysAgo))
+try? FileManager.default.createDirectory(at: cx40Dir, withIntermediateDirectories: true)
+cxWrite(cx40Dir, name: "rollout-2026-01-01T12-00-00-\(idOldButFresh).jsonl",
+        lines: [cxMetaFor(id: idOldButFresh), cxTurnEnd])   // no backdate → fresh mtime
+let idTooOld = "20202020-2020-2020-2020-202020202020"
+let cx200Dir = cxRoot.appendingPathComponent(cxDayFmt.string(from: cx200DaysAgo))
+try? FileManager.default.createDirectory(at: cx200Dir, withIntermediateDirectories: true)
+cxWrite(cx200Dir, name: "rollout-2025-01-01T12-00-00-\(idTooOld).jsonl",
+        lines: [cxMetaFor(id: idTooOld), cxTurnEnd])   // fresh mtime too, but beyond the slack
+let cxPrunePolled = CodexProvider(sessionsDir: cxRoot.path).poll(now: cxDiscoverNow)
+check(cxPrunePolled.contains(where: { $0.fullID == idOldButFresh }),
+      "CodexProvider date-prune: a ~40-day-old day-dir with a FRESH mtime is still discovered (90-day slack)")
+check(!cxPrunePolled.contains(where: { $0.fullID == idTooOld }),
+      "CodexProvider date-prune: a ~200-day-old day-dir is pruned even with a fresh mtime (walk stays bounded)")
+
+// --- CodexProvider TailCache: incremental read correctness across polls on the SAME provider
+//     instance, including a tool-call JSON line split ACROSS two writes (simulating an interrupted
+//     mid-write flush) — the partial half must not be committed early, and once completed by the
+//     next append it must be parsed EXACTLY ONCE (no loss, no duplication). This is the regression
+//     lock for the byte-offset tracking the incremental-read performance fix depends on. ---
+let cxTailDir = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("ai-codex-tail-\(getpid())-\(UUID().uuidString)")
+fixtureWorkDirs.append(cxTailDir)
+let cxTailDay = cxTailDir.appendingPathComponent(cxDayFmt.string(from: cxDiscoverNow))
+try? FileManager.default.createDirectory(at: cxTailDay, withIntermediateDirectories: true)
+let idTail = "12121212-1212-1212-1212-121212121212"
+let cxTailFile = cxTailDay.appendingPathComponent("rollout-2026-07-10T12-06-00-\(idTail).jsonl")
+let cxTailProvider = CodexProvider(sessionsDir: cxTailDir.path)
+let cxToolCall1 = #"{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_1","name":"shell","input":"{}","status":"completed"}}"#
+let cxSplitIdx = cxToolCall1.index(cxToolCall1.startIndex, offsetBy: 40)
+let cxToolCallPart1 = String(cxToolCall1[..<cxSplitIdx])
+let cxToolCallPart2 = String(cxToolCall1[cxSplitIdx...])
+let cxToolCall2 = #"{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_2","name":"shell","input":"{}","status":"completed"}}"#
+// Poll 1: meta + user message, then the tool-call line cut off mid-JSON with NO trailing newline
+// (as if the write was interrupted right there). The partial fragment must not be committed.
+try? (cxMetaFor(id: idTail) + "\n" + cxUserLine + "\n" + cxToolCallPart1)
+    .write(to: cxTailFile, atomically: true, encoding: .utf8)
+let cxTailPoll1 = cxTailProvider.poll(now: cxDiscoverNow)
+check(cxTailPoll1.first(where: { $0.fullID == idTail })?.steps == 0,
+      "CodexProvider tail-cache: poll 1 — a tool-call line split mid-write (no trailing newline) is NOT committed yet")
+// Poll 2 (SAME provider instance → exercises the cache): append the rest of the interrupted line
+// plus a second complete tool-call line. Steps must be exactly 2 — not 0 (the completed first line
+// lost) and not 3+ (the first line double-counted from a wrong byte offset).
+let cxTailHandle = FileHandle(forWritingAtPath: cxTailFile.path)
+cxTailHandle?.seekToEndOfFile()
+cxTailHandle?.write(Data((cxToolCallPart2 + "\n" + cxToolCall2 + "\n").utf8))
+try? cxTailHandle?.close()
+let cxTailPoll2 = cxTailProvider.poll(now: cxDiscoverNow)
+check(cxTailPoll2.first(where: { $0.fullID == idTail })?.steps == 2,
+      "CodexProvider tail-cache: poll 2 — completed split line + new line → steps == 2 exactly (no loss, no duplication)")
 
 // Tidy up every fixture / install-root / scratch dir built above. (Top-level `defer` would be skipped
 // by the `exit()` below, so cleanup is explicit — matching the SettingsFile temp-dir teardown earlier.)

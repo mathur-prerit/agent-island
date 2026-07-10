@@ -54,9 +54,16 @@ public struct OpenCodeMessage: Equatable, Sendable {
 
     /// Coerce a JSON number (Int or Double) to Int; nil for anything else. SQLite/JSON round-trips
     /// large millisecond timestamps as Double, so a plain `as? Int` cast would silently drop them.
+    /// Clamped, never trapping: `Int(d)` on a Double outside `Int`'s range (or non-finite) is a
+    /// FATAL runtime trap in Swift — a corrupt/garbled row must degrade, not crash the app.
     private static func intValue(_ any: Any?) -> Int? {
         if let i = any as? Int { return i }
-        if let d = any as? Double { return Int(d) }
+        if let d = any as? Double {
+            guard d.isFinite else { return nil }
+            if d >= Double(Int.max) { return Int.max }
+            if d <= Double(Int.min) { return Int.min }
+            return Int(d)
+        }
         return nil
     }
 }

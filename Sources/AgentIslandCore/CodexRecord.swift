@@ -80,10 +80,13 @@ public struct CodexRecord: Equatable, Sendable {
         case "session_meta":
             // `thread_source` is the verified subagent marker; a dict-shaped `source` carrying a
             // `subagent` key is the same fact from the other end — accept either (belt-and-suspenders
-            // against either field drifting).
+            // against either field drifting). The `subagent` value must itself be a populated dict —
+            // an explicit JSON null there (`"source":{"subagent":null}`) is NOT "present" and must not
+            // misclassify a top-level session as a sub-agent (NSNull != nil, so a naive `!= nil` check
+            // would trip on it and silently drop a real top-level row).
             let threadSource = payload["thread_source"] as? String
             let sourceDict = payload["source"] as? [String: Any]
-            let isSub = threadSource == "subagent" || sourceDict?["subagent"] != nil
+            let isSub = threadSource == "subagent" || (sourceDict?["subagent"] as? [String: Any]) != nil
             let ts = (payload["timestamp"] as? String) ?? (obj["timestamp"] as? String)
             return CodexRecord(kind: .sessionMeta,
                                metaID: payload["id"] as? String ?? payload["session_id"] as? String,
@@ -133,9 +136,18 @@ public struct CodexRecord: Equatable, Sendable {
 
     /// Coerce a JSON number (Int or Double) to Int; nil for anything else. Token counts can round-
     /// trip as Double — a plain `as? Int` cast would silently drop them (same as `OpenCodeMessage`).
+    /// Clamped, never trapping: `Int(d)` on a Double outside `Int`'s range (or non-finite) is a
+    /// FATAL runtime trap in Swift, not a normal failure — an absent-day-1 fuzz test reproduced a
+    /// full app crash from a single oversized/garbled `token_count` value, which violates this
+    /// provider's fail-soft contract (garbage input must never crash, only omit/degrade).
     private static func intValue(_ any: Any?) -> Int? {
         if let i = any as? Int { return i }
-        if let d = any as? Double { return Int(d) }
+        if let d = any as? Double {
+            guard d.isFinite else { return nil }
+            if d >= Double(Int.max) { return Int.max }
+            if d <= Double(Int.min) { return Int.min }
+            return Int(d)
+        }
         return nil
     }
 }
