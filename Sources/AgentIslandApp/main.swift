@@ -80,10 +80,12 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     // The poll-only providers merged into the island alongside the Claude daemon/poll path. Claude is
-    // the default + verified provider; OpenCode is additive (reads its SQLite db read-only). Both live
-    // behind the `SessionProvider` protocol in AgentIslandCore.
+    // the default + verified provider; OpenCode (reads its SQLite db read-only) and Codex (reads
+    // `~/.codex/sessions` rollout JSONL read-only) are additive. All live behind the
+    // `SessionProvider` protocol in AgentIslandCore.
     private let claudeProvider = ClaudeCodeProvider()
     private let openCodeProvider = OpenCodeProvider()
+    private let codexProvider = CodexProvider()
 
     func start() {
         // Seed the lighthouse glyph (a mini of the app logo) before the first refresh() (re-tinted below).
@@ -770,11 +772,14 @@ final class AppController: NSObject, NSMenuDelegate {
 
     private func activeSessions() -> [Session] {
         if let d = daemonSessions() {
-            // The Claude daemon is authoritative for Claude rows, but it knows nothing about OpenCode
-            // (poll-only, independent of the daemon). Without this merge, OpenCode rows vanish whenever
-            // the daemon is up (the default after consent). Merge OpenCode's poll alongside — the
-            // daemon rows are appended-to and re-sorted, never routed through the daemon or mutated.
-            return Self.mergeOpenCode(intoDaemon: d, openCode: openCodeProvider.poll(now: Date()))
+            // The Claude daemon is authoritative for Claude rows, but it knows nothing about the
+            // poll-only providers (OpenCode, Codex — independent of the daemon). Without this merge,
+            // their rows vanish whenever the daemon is up (the default after consent). Merge their
+            // polls alongside — the daemon rows are appended-to and re-sorted, never routed through
+            // the daemon or mutated.
+            let now = Date()
+            return Self.mergePolled(intoDaemon: d,
+                                    polled: openCodeProvider.poll(now: now) + codexProvider.poll(now: now))
         }
         // Daemon down/stale → polling. Window identity doesn't go stale the way *state* does (a
         // terminal window doesn't move), so load it best-effort from state.json regardless of the
@@ -783,16 +788,16 @@ final class AppController: NSObject, NSMenuDelegate {
         return polledSessions()
     }
 
-    /// Merge OpenCode poll rows into the daemon-fresh Claude list. The daemon rows are kept exactly as
-    /// produced (content byte-for-byte unchanged); OpenCode rows are mapped and appended, then the
-    /// COMBINED list is re-sorted with the SAME comparator the poll path uses — `DisplayPriority.rank`
-    /// ascending, then `lastActivity` descending. A trailing original-index tiebreaker keeps the sort
-    /// stable, so daemon rows preserve their relative order within a priority rank (and among each
-    /// other, since they share a nil `lastActivity`). OpenCode stays poll-only and independent of the
-    /// daemon's authority — this only affects display order of the merged list.
-    private static func mergeOpenCode(intoDaemon daemon: [Session], openCode: [ProviderSession]) -> [Session] {
-        guard !openCode.isEmpty else { return daemon }   // nothing to merge → daemon untouched
-        let combined = daemon + openCode.map(Self.session(from:))
+    /// Merge poll-only provider rows (OpenCode, Codex) into the daemon-fresh Claude list. The daemon
+    /// rows are kept exactly as produced (content byte-for-byte unchanged); polled rows are mapped and
+    /// appended, then the COMBINED list is re-sorted with the SAME comparator the poll path uses —
+    /// `DisplayPriority.rank` ascending, then `lastActivity` descending. A trailing original-index
+    /// tiebreaker keeps the sort stable, so daemon rows preserve their relative order within a
+    /// priority rank (and among each other, since they share a nil `lastActivity`). The polled
+    /// providers stay independent of the daemon's authority — this only affects display order.
+    private static func mergePolled(intoDaemon daemon: [Session], polled: [ProviderSession]) -> [Session] {
+        guard !polled.isEmpty else { return daemon }   // nothing to merge → daemon untouched
+        let combined = daemon + polled.map(Self.session(from:))
         return SessionMergeOrder.ordered(combined, status: \.status, lastActivity: \.lastActivity)
     }
 
@@ -890,12 +895,14 @@ final class AppController: NSObject, NSMenuDelegate {
     /// Poll every enabled provider and merge into one list. Claude is polled via `ClaudeCodeProvider`
     /// (a verbatim extraction of the old inline `~/.claude/projects` scan — same discovery, parse,
     /// state derivation, idle downgrade, and sort, now living in AgentIslandCore behind the
-    /// `SessionProvider` protocol). OpenCode is additive: its SQLite db read read-only, top-level
-    /// non-archived sessions only. Each provider already sorts its own list by action-priority then
-    /// recency; merging preserves that order across providers so the most-urgent rows still float up.
+    /// `SessionProvider` protocol). OpenCode (SQLite, top-level non-archived sessions) and Codex
+    /// (rollout JSONL, top-level non-subagent sessions) are additive, both read-only. Each provider
+    /// already sorts its own list by action-priority then recency; merging preserves that order
+    /// across providers so the most-urgent rows still float up.
     private func polledSessions() -> [Session] {
         let now = Date()
         let merged = claudeProvider.poll(now: now) + openCodeProvider.poll(now: now)
+            + codexProvider.poll(now: now)
         return merged
             .sorted(by: Self.providerSortsBefore)
             .map(Self.session(from:))
