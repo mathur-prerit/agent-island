@@ -1692,21 +1692,58 @@ check(AutoExpandState.next(current: .dismissedThisEpisode, anyWaiting: false, en
 check(AutoExpandState.next(current: .forced, anyWaiting: true, enabled: true, manuallyExpanded: false) == .forced,
       "AutoExpandState.next: forced stays forced tick-over-tick while conditions still hold")
 
-let click1 = AutoExpandState.afterHeaderClick(current: .forced, manuallyExpanded: false)
+let click1 = AutoExpandState.afterHeaderClick(current: .forced, anyWaiting: false, manuallyExpanded: false)
 check(click1.next == .dismissedThisEpisode && click1.shouldToggleManual == false,
       "AutoExpandState.afterHeaderClick: clicking a forced-only panel dismisses it, does NOT touch the manual preference")
-let click2 = AutoExpandState.afterHeaderClick(current: .idle, manuallyExpanded: false)
+let click2 = AutoExpandState.afterHeaderClick(current: .idle, anyWaiting: false, manuallyExpanded: false)
 check(click2.next == .idle && click2.shouldToggleManual == true,
       "AutoExpandState.afterHeaderClick: idle -> ordinary manual toggle (persist)")
-let click3 = AutoExpandState.afterHeaderClick(current: .idle, manuallyExpanded: true)
+let click3 = AutoExpandState.afterHeaderClick(current: .idle, anyWaiting: false, manuallyExpanded: true)
 check(click3.next == .idle && click3.shouldToggleManual == true,
-      "AutoExpandState.afterHeaderClick: a manually-expanded panel collapses normally (persist)")
-let click4 = AutoExpandState.afterHeaderClick(current: .forced, manuallyExpanded: true)
+      "AutoExpandState.afterHeaderClick: a manually-expanded panel collapses normally when nothing is waiting (persist, no dismissal needed)")
+// REGRESSION LOCK for the integration bug: collapsing a MANUALLY-expanded panel while something is
+// STILL waiting must record a dismissal too — not just the auto-forced case — else the next tick's
+// next() sees the same wait still active and silently re-forces the panel back open.
+let click3b = AutoExpandState.afterHeaderClick(current: .idle, anyWaiting: true, manuallyExpanded: true)
+check(click3b.next == .dismissedThisEpisode && click3b.shouldToggleManual == true,
+      "AutoExpandState.afterHeaderClick: collapsing a manually-expanded panel WHILE STILL WAITING also dismisses (prevents silent re-expand)")
+let click4 = AutoExpandState.afterHeaderClick(current: .forced, anyWaiting: false, manuallyExpanded: true)
 check(click4.next == .forced && click4.shouldToggleManual == true,
-      "AutoExpandState.afterHeaderClick: forced + already manually expanded -> ordinary manual toggle (not solely auto-expand's doing)")
-let click5 = AutoExpandState.afterHeaderClick(current: .dismissedThisEpisode, manuallyExpanded: false)
+      "AutoExpandState.afterHeaderClick: forced + already manually expanded, nothing waiting -> ordinary manual toggle")
+let click4b = AutoExpandState.afterHeaderClick(current: .forced, anyWaiting: true, manuallyExpanded: true)
+check(click4b.next == .dismissedThisEpisode && click4b.shouldToggleManual == true,
+      "AutoExpandState.afterHeaderClick: forced + already manually expanded, collapsing WHILE STILL WAITING -> dismisses too (uniform rule)")
+let click5 = AutoExpandState.afterHeaderClick(current: .dismissedThisEpisode, anyWaiting: false, manuallyExpanded: false)
 check(click5.next == .dismissedThisEpisode && click5.shouldToggleManual == true,
       "AutoExpandState.afterHeaderClick: clicking an already-dismissed panel again is an ordinary manual toggle")
+
+// --- SEQUENCE regression: chains next()/afterHeaderClick() the way IslandPanel really does, tick
+//     after tick, to reproduce the exact integration bug the final review caught (no single-call
+//     unit test above can see it — it only shows up across a SEQUENCE of ticks + one click). ---
+var seqState = AutoExpandState.idle
+var seqManual = false
+// 1. user manually expands (nothing waiting yet).
+var seqClick = AutoExpandState.afterHeaderClick(current: seqState, anyWaiting: false, manuallyExpanded: seqManual)
+seqState = seqClick.next; if seqClick.shouldToggleManual { seqManual.toggle() }
+check(seqManual == true && seqState == .idle, "AutoExpandState sequence: step 1 manual expand -> manuallyExpanded=true")
+// 2. a session starts waiting; a refresh tick runs next() — already-open, nothing to force.
+seqState = AutoExpandState.next(current: seqState, anyWaiting: true, enabled: true, manuallyExpanded: seqManual)
+check(seqState == .idle && seqManual == true, "AutoExpandState sequence: step 2 wait starts while already manually expanded -> untouched")
+// 3. user manually collapses WHILE still waiting.
+seqClick = AutoExpandState.afterHeaderClick(current: seqState, anyWaiting: true, manuallyExpanded: seqManual)
+seqState = seqClick.next; if seqClick.shouldToggleManual { seqManual.toggle() }
+check(seqManual == false && seqState == .dismissedThisEpisode,
+      "AutoExpandState sequence: step 3 manual collapse mid-wait -> collapsed AND dismissed recorded")
+// 4. THE BUG: a later refresh tick with the SAME wait still active must NOT silently re-expand.
+seqState = AutoExpandState.next(current: seqState, anyWaiting: true, enabled: true, manuallyExpanded: seqManual)
+check(seqState == .dismissedThisEpisode,
+      "AutoExpandState sequence: step 4 (REGRESSION LOCK) next tick, same wait, does NOT silently re-expand what the user just collapsed")
+// 5. wait fully clears -> ready for a fresh episode.
+seqState = AutoExpandState.next(current: seqState, anyWaiting: false, enabled: true, manuallyExpanded: seqManual)
+check(seqState == .idle, "AutoExpandState sequence: step 5 wait clears -> idle, ready for a fresh episode")
+// 6. a NEW wait starts -> triggers fresh (not still suppressed).
+seqState = AutoExpandState.next(current: seqState, anyWaiting: true, enabled: true, manuallyExpanded: seqManual)
+check(seqState == .forced, "AutoExpandState sequence: step 6 a fresh wait after clearing triggers auto-expand again")
 
 // Tidy up every fixture / install-root / scratch dir built above. (Top-level `defer` would be skipped
 // by the `exit()` below, so cleanup is explicit — matching the SettingsFile temp-dir teardown earlier.)
